@@ -222,7 +222,7 @@ st.markdown(
                 padding: 18px 24px; border-radius: 10px; color: white; margin-bottom: 18px;">
         <h2 style="margin: 0; color: white; font-size: 1.65rem;">🌿 DINPP Live MEL & Donor Dashboard</h2>
         <p style="margin: 4px 0 0 0; color: #CCFBF1; font-size: 0.92rem;">
-            Real-time multi-form overview, District, Municipality & Ward coverage, cross-form linkage, and QA monitoring (Smap Live API)
+            Real-time multi-form overview, District, Municipality & Ward coverage, cross-form linkage, QA, and Excel-style raw data explorer
         </p>
     </div>
     """,
@@ -502,6 +502,15 @@ def plot_osm_map(geo_df, color_col, hover_cols, title):
     return fig
 
 
+def is_smap_meta_col(col_name):
+    c = str(col_name).lower().strip()
+    return c.startswith("_") or c in {
+        "prikey", "instanceid", "formhub/uuid", "meta/instanceid",
+        "deviceid", "subscriberid", "simserial", "phonenumber",
+        "upload_time", "upload time", "user", "survey_notes",
+    }
+
+
 # ==============================================================================
 # 3. LOAD ALL ACTIVE FORMS & AUTO-DETECT DISTRICT / MUNICIPALITY / WARD COLUMNS
 # ==============================================================================
@@ -569,11 +578,12 @@ with st.sidebar:
 # ==============================================================================
 # 4. DASHBOARD TABS
 # ==============================================================================
-tab_glance, tab_link, tab_qa, tab_deep = st.tabs([
+tab_glance, tab_link, tab_qa, tab_deep, tab_raw = st.tabs([
     "🏠 At a Glance (Donor Snapshot)",
     "🔗 Cross-Form Linkage",
     "🛡️ Data Quality & Field Team",
     "🔍 Single Form Deep-Dive",
+    "📄 Raw Data (Excel View)",
 ])
 
 
@@ -583,7 +593,6 @@ tab_glance, tab_link, tab_qa, tab_deep = st.tabs([
 with tab_glance:
     now_npt = pd.Timestamp.now(tz=NEPAL_TZ).tz_localize(None)
 
-    # Collect all available Districts and District->Municipality pairs safely
     all_districts_found = set()
     all_mun_pairs = set()
     for title, df_raw in datasets.items():
@@ -684,7 +693,6 @@ with tab_glance:
         mun_series = df_raw[m_col].map(clean_municipality_value) if m_col else pd.Series(None, index=df_raw.index, dtype="object")
         ward_series = df_raw[w_col].map(clean_ward_value) if w_col else pd.Series(None, index=df_raw.index, dtype="object")
 
-        # Apply Time + District + Municipality Global Filters
         mask = pd.Series(True, index=df_raw.index)
         if date_preset == "Last 7 Days":
             mask &= dt_series >= cutoff_7d
@@ -707,7 +715,6 @@ with tab_glance:
         mun_filt = mun_series[mask]
         ward_filt = ward_series[mask]
 
-        # Counts
         valid_dt = dt_series.dropna()
         cnt_7d = int((valid_dt >= cutoff_7d).sum())
         cnt_prev_7d = int(((valid_dt >= cutoff_14d) & (valid_dt < cutoff_7d)).sum())
@@ -738,7 +745,6 @@ with tab_glance:
         filtered_muns_set.update(form_muns)
         filtered_wards_set.update(form_wards_keys)
 
-        # Save Geographic records for multi-form charts
         if not df_filt.empty:
             geo_records.append(
                 pd.DataFrame({
@@ -780,7 +786,7 @@ with tab_glance:
     summary_df = pd.DataFrame(summary_rows)
     filtered_total = int(summary_df["Records (Filtered)"].sum())
 
-    # 6 Executive KPI Cards (Municipality KPI right beside District!)
+    # 6 Executive KPI Cards
     k1, k2, k3, k4, k5, k6 = st.columns(6)
     k1.metric(
         "Submissions",
@@ -799,7 +805,6 @@ with tab_glance:
         delta_color="off",
     )
 
-    # Copy-Ready Donor Brief
     latest_str = latest_overall.strftime("%d %b %Y, %H:%M NPT") if latest_overall is not None else "N/A"
     top_form_row = summary_df.sort_values("Records (Filtered)", ascending=False).iloc[0]
     dist_phrase = (
@@ -817,9 +822,7 @@ with tab_glance:
     with st.expander("📝 Copy-Ready Donor Update Brief", expanded=True):
         st.text_area("Copy and paste into email / Slack / Teams:", value=brief_text, height=78, label_visibility="collapsed")
 
-    # --------------------------------------------------------------------------
     # SECTION A: DISTRICT, MUNICIPALITY & WARD COVERAGE ACROSS ALL FORMS
-    # --------------------------------------------------------------------------
     st.markdown('<div class="section-header">📍 Geographic Coverage: District, Municipality & Ward Breakdown</div>', unsafe_allow_html=True)
 
     geo_all_df = pd.concat(geo_records, ignore_index=True) if geo_records else pd.DataFrame()
@@ -835,7 +838,6 @@ with tab_glance:
             "each form's location columns."
         )
     else:
-        # Row 1: District-Wise Stacked Bar + Interactive Hierarchy (Sunburst / Treemap)
         dr1, dr2 = st.columns([1.25, 1])
 
         with dr1:
@@ -904,7 +906,6 @@ with tab_glance:
             fig_hier = style_fig(fig_hier, height=390)
             st.plotly_chart(fig_hier, use_container_width=True)
 
-        # Row 2: Municipality-Wise Breakdown + Ward-Level Breakdown
         mr1, mr2 = st.columns([1.15, 1.15])
         mun_valid = geo_valid_dist[geo_valid_dist["Municipality"] != "Unspecified"].copy()
         ward_valid = geo_valid_dist[geo_valid_dist["Ward"] != "Unspecified"].copy()
@@ -1021,7 +1022,6 @@ with tab_glance:
                     .reset_index()
                 )
 
-        # Row 3: District × Form Count Matrix
         st.markdown("**District × Form Count Matrix**")
         district_matrix = pd.crosstab(
             geo_valid_dist["District"],
@@ -1052,9 +1052,7 @@ with tab_glance:
             )
         st.dataframe(district_matrix, use_container_width=True)
 
-    # --------------------------------------------------------------------------
     # SECTION B: COLLECTION TIMELINE & MULTI-FORM MAP
-    # --------------------------------------------------------------------------
     st.markdown('<div class="section-header">📈 Field Momentum & Geographic Map</div>', unsafe_allow_html=True)
     v1_left, v1_right = st.columns(2)
 
@@ -1092,9 +1090,7 @@ with tab_glance:
         else:
             st.info("No GPS coordinates detected in the filtered records.")
 
-    # --------------------------------------------------------------------------
     # SECTION C: FORM SUMMARY TABLE & ONE-CLICK DONOR PACK EXPORT
-    # --------------------------------------------------------------------------
     st.markdown('<div class="section-header">📋 Form-by-Form Summary & Donor Export</div>', unsafe_allow_html=True)
     st.dataframe(summary_df, use_container_width=True)
 
@@ -1332,13 +1328,13 @@ with tab_deep:
     subforms = chosen_form.get("subforms", {})
     chosen_subform = None
     if subforms:
-        sub_choice = st.selectbox("Dataset / Repeat Table", ["Main Form"] + list(subforms.keys()))
+        sub_choice = st.selectbox("Dataset / Repeat Table", ["Main Form"] + list(subforms.keys()), key="deep_subform")
         if sub_choice != "Main Form":
             chosen_subform = sub_choice
 
     try:
         df = (
-            datasets[chosen_title]
+            datasets[chosen_title].copy()
             if chosen_subform is None
             else get_survey_data(chosen_form["id_string"], subform=chosen_subform, user_token_key=auth_cache_key)
         )
@@ -1351,7 +1347,6 @@ with tab_deep:
         st.info("This form/subform currently has 0 submissions.")
         st.stop()
 
-    # Ensure subforms also decode District/Municipality codes if present
     if chosen_subform is not None:
         d_sub = find_col(df, ["district", "dist", "district_name", "jilla"])
         m_sub = find_col(df, ["municipality", "mun"], exact_only=True) or find_col(
@@ -1467,11 +1462,358 @@ with tab_deep:
             )
             st.plotly_chart(style_fig(fig_ct, height=400), use_container_width=True)
 
-    with st.expander("View Raw Dataset"):
-        st.dataframe(df.head(300), use_container_width=True)
-        st.download_button(
-            "⬇️ Download Filtered Dataset CSV",
-            df.to_csv(index=False).encode("utf-8"),
-            f"{chosen_form['id_string']}_filtered.csv",
-            "text/csv",
+    st.info("💡 Need Excel-style multi-column filtering, sorting, column hiding, or Pivot totals? Open the **📄 Raw Data (Excel View)** tab above.")
+
+
+# ------------------------------------------------------------------------------
+# TAB 5: RAW DATA (EXCEL-STYLE WORKSPACE)
+# ------------------------------------------------------------------------------
+with tab_raw:
+    st.subheader("📄 Raw Dataset Explorer (Excel-Style Filter, Sort & Pivot)")
+    st.caption("Filter, search, hide columns, sort, and summarize live Smap data directly in your browser without downloading to Excel.")
+
+    rs1, rs2 = st.columns([2, 1])
+    with rs1:
+        raw_title = st.selectbox("Select Form", [f["title"] for f in active_forms], key="raw_form_select")
+        raw_form_obj = next(f for f in active_forms if f["title"] == raw_title)
+
+    raw_subforms = raw_form_obj.get("subforms", {})
+    raw_subform_name = None
+    with rs2:
+        if raw_subforms:
+            raw_sub_choice = st.selectbox("Dataset / Repeat Table", ["Main Form"] + list(raw_subforms.keys()), key="raw_subform_select")
+            if raw_sub_choice != "Main Form":
+                raw_subform_name = raw_sub_choice
+        else:
+            st.text_input("Dataset", value="Main Form", disabled=True, key="raw_no_sub_lbl")
+
+    try:
+        raw_df = (
+            datasets[raw_title].copy()
+            if raw_subform_name is None
+            else get_survey_data(raw_form_obj["id_string"], subform=raw_subform_name, user_token_key=auth_cache_key)
+        )
+    except requests.HTTPError as ex:
+        status = ex.response.status_code if ex.response is not None else ""
+        st.error(f"Smap returned {status} for {raw_title}.")
+        st.stop()
+
+    if raw_df.empty:
+        st.info("This form/subform currently has 0 submissions.")
+        st.stop()
+
+    if raw_subform_name is not None:
+        d_raw_sub = find_col(raw_df, ["district", "dist", "district_name", "jilla"])
+        m_raw_sub = find_col(raw_df, ["municipality", "mun"], exact_only=True) or find_col(
+            raw_df, ["municipality", "palika", "local_level", "gaupalika", "nagarpalika", "mun_name", "mun_code"]
+        )
+        if d_raw_sub:
+            raw_df[d_raw_sub] = raw_df[d_raw_sub].map(clean_district_value).fillna(raw_df[d_raw_sub])
+        if m_raw_sub:
+            raw_df[m_raw_sub] = raw_df[m_raw_sub].map(clean_municipality_value).fillna(raw_df[m_raw_sub])
+
+    form_key_tag = re.sub(r"[^a-zA-Z0-9_]", "_", f"{raw_title}_{raw_subform_name or 'main'}")
+
+    # 1. Global Search + Column Visibility Controls
+    rc1, rc2, rc3 = st.columns([2, 1, 1])
+    with rc1:
+        global_search = st.text_input(
+            "🔎 Global Search (across all columns)",
+            value="",
+            placeholder="Type any ID, farmer name, district, ward, phone, enumerator...",
+            key=f"raw_gsearch_{form_key_tag}",
+        )
+    with rc2:
+        hide_meta = st.checkbox(
+            "Hide Smap system columns",
+            value=False,
+            key=f"raw_hide_meta_{form_key_tag}",
+            help="Hides technical metadata columns like _uuid, prikey, instanceid, deviceid.",
+        )
+    with rc3:
+        highlight_blanks = st.checkbox(
+            "🟡 Highlight blank cells",
+            value=False,
+            key=f"raw_hl_null_{form_key_tag}",
+            help="Highlights empty cells in yellow (applies when visible table has <= 10,000 cells).",
+        )
+
+    avail_cols = [c for c in raw_df.columns if not (hide_meta and is_smap_meta_col(c))]
+    if not avail_cols:
+        avail_cols = list(raw_df.columns)
+
+    visible_cols = st.multiselect(
+        "👁️ Columns to Display (remove columns to hide them, or reorder):",
+        options=avail_cols,
+        default=avail_cols,
+        key=f"raw_vis_cols_{form_key_tag}_{hide_meta}",
+    )
+    if not visible_cols:
+        st.warning("Select at least one column to display.")
+        st.stop()
+
+    # 2. Excel-Style Multi-Column Filter Builder
+    filtered_df = raw_df.copy()
+    with st.expander("🎛️ Excel-Style Column Filters (Click to filter by multiple columns)", expanded=True):
+        filter_cols = st.multiselect(
+            "Choose columns to filter on:",
+            options=list(raw_df.columns),
+            default=[],
+            placeholder="Pick one or more columns (e.g., District, Municipality, Gender, Age, Date)...",
+            key=f"raw_fcols_{form_key_tag}",
+        )
+
+        if filter_cols:
+            f_grid = st.columns(min(3, len(filter_cols)))
+            for idx, fcol in enumerate(filter_cols):
+                box = f_grid[idx % min(3, len(filter_cols))]
+                series = raw_df[fcol]
+                col_key = f"rf_{form_key_tag}_{idx}_{re.sub(r'[^a-zA-Z0-9]', '_', str(fcol))}"
+
+                with box:
+                    st.markdown(f"**Filter: `{fcol}`**")
+
+                    # Case A: Numeric column (range slider)
+                    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+                        non_null = series.dropna()
+                        if non_null.empty:
+                            st.caption("All values are blank.")
+                        else:
+                            cmin, cmax = float(non_null.min()), float(non_null.max())
+                            inc_na = st.checkbox("Include blanks", value=True, key=f"{col_key}_na")
+                            if cmin < cmax:
+                                rng = st.slider(
+                                    "Range",
+                                    min_value=cmin,
+                                    max_value=cmax,
+                                    value=(cmin, cmax),
+                                    key=f"{col_key}_rng",
+                                    label_visibility="collapsed",
+                                )
+                                cond = filtered_df[fcol].between(rng[0], rng[1])
+                                if inc_na:
+                                    cond = cond | filtered_df[fcol].isna()
+                                filtered_df = filtered_df[cond]
+                            else:
+                                st.caption(f"All values = {cmin}")
+                                if not inc_na:
+                                    filtered_df = filtered_df[filtered_df[fcol].notna()]
+
+                    # Case B: Datetime or parseable date column
+                    elif pd.api.types.is_datetime64_any_dtype(series) or (
+                        any(tok in fcol.lower() for tok in ["date", "time", "_start", "_end"])
+                        and parse_dt_series(series).notna().sum() > max(1, int(len(series.dropna()) * 0.6))
+                    ):
+                        dt_col = parse_dt_series(series)
+                        valid_dt = dt_col.dropna()
+                        if valid_dt.empty:
+                            st.caption("No valid dates.")
+                        else:
+                            d_min, d_max = valid_dt.min().date(), valid_dt.max().date()
+                            inc_na_dt = st.checkbox("Include blanks", value=True, key=f"{col_key}_dtna")
+                            d_pick = st.date_input(
+                                "Date range",
+                                value=(d_min, d_max),
+                                min_value=d_min,
+                                max_value=d_max,
+                                key=f"{col_key}_dt",
+                                label_visibility="collapsed",
+                            )
+                            if isinstance(d_pick, tuple) and len(d_pick) == 2:
+                                s_ts = pd.Timestamp(d_pick[0])
+                                e_ts = pd.Timestamp(d_pick[1]) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+                                cur_dt = parse_dt_series(filtered_df[fcol])
+                                cond = (cur_dt >= s_ts) & (cur_dt <= e_ts)
+                                if inc_na_dt:
+                                    cond = cond | cur_dt.isna()
+                                filtered_df = filtered_df[cond]
+
+                    # Case C: Categorical / Low-cardinality (<= 40 unique values) -> Excel checkboxes
+                    elif series.nunique(dropna=True) <= 40:
+                        opts = sorted(series.fillna("(Blank)").astype(str).unique().tolist())
+                        picked = st.multiselect(
+                            "Select values",
+                            options=opts,
+                            default=opts,
+                            key=f"{col_key}_cat",
+                            label_visibility="collapsed",
+                        )
+                        filtered_df = filtered_df[filtered_df[fcol].fillna("(Blank)").astype(str).isin(picked)]
+
+                    # Case D: High-cardinality text -> Contains / Equals / Starts with / Blanks
+                    else:
+                        op = st.selectbox(
+                            "Condition",
+                            ["Contains", "Equals", "Starts with", "Is Blank", "Is Not Blank"],
+                            key=f"{col_key}_op",
+                            label_visibility="collapsed",
+                        )
+                        if op in ("Contains", "Equals", "Starts with"):
+                            q_txt = st.text_input("Search text", key=f"{col_key}_txt", placeholder="Type value...")
+                            if q_txt:
+                                s_str = filtered_df[fcol].fillna("").astype(str)
+                                if op == "Contains":
+                                    filtered_df = filtered_df[s_str.str.contains(q_txt, case=False, regex=False, na=False)]
+                                elif op == "Equals":
+                                    filtered_df = filtered_df[s_str.str.lower() == q_txt.strip().lower()]
+                                else:
+                                    filtered_df = filtered_df[s_str.str.lower().str.startswith(q_txt.strip().lower())]
+                        elif op == "Is Blank":
+                            filtered_df = filtered_df[filtered_df[fcol].isna() | (filtered_df[fcol].astype(str).str.strip() == "")]
+                        elif op == "Is Not Blank":
+                            filtered_df = filtered_df[filtered_df[fcol].notna() & (filtered_df[fcol].astype(str).str.strip() != "")]
+
+    # Apply Global Search across all rows
+    if global_search.strip():
+        term = global_search.strip()
+        g_mask = filtered_df.astype(str).apply(
+            lambda col_s: col_s.str.contains(term, case=False, regex=False, na=False)
+        ).any(axis=1)
+        filtered_df = filtered_df[g_mask]
+
+    # 3. Excel-Style Sorting & Pagination Controls
+    sc1, sc2, sc3, sc4 = st.columns([1.6, 1.2, 1, 1])
+    with sc1:
+        sort_col = st.selectbox(
+            "↕️ Sort by column",
+            ["(Original Order)"] + visible_cols,
+            key=f"raw_sort_col_{form_key_tag}",
+        )
+    with sc2:
+        sort_order = st.radio(
+            "Sort direction",
+            ["Ascending", "Descending"],
+            horizontal=True,
+            key=f"raw_sort_dir_{form_key_tag}",
+        )
+    with sc3:
+        page_size = st.selectbox(
+            "Rows per page",
+            [50, 100, 250, "All"],
+            index=1,
+            key=f"raw_psize_{form_key_tag}",
+        )
+
+    if sort_col != "(Original Order)" and sort_col in filtered_df.columns and not filtered_df.empty:
+        asc = sort_order == "Ascending"
+        try:
+            filtered_df = filtered_df.sort_values(by=sort_col, ascending=asc, na_position="last")
+        except TypeError:
+            filtered_df = filtered_df.sort_values(
+                by=sort_col,
+                ascending=asc,
+                na_position="last",
+                key=lambda s: s.astype(str),
+            )
+
+    view_df = filtered_df[visible_cols].copy()
+
+    # Pagination
+    total_filtered = len(view_df)
+    if page_size != "All" and total_filtered > int(page_size):
+        n_pages = (total_filtered - 1) // int(page_size) + 1
+        with sc4:
+            page_num = st.number_input(f"Page (1–{n_pages})", min_value=1, max_value=n_pages, value=1, step=1, key=f"raw_pg_{form_key_tag}")
+        start_i = (int(page_num) - 1) * int(page_size)
+        end_i = start_i + int(page_size)
+        display_df = view_df.iloc[start_i:end_i]
+    else:
+        with sc4:
+            st.metric("Matching Rows", f"{total_filtered:,} / {len(raw_df):,}")
+        display_df = view_df
+
+    # 4. Excel Status Bar (KPIs + Numeric Totals)
+    sb1, sb2, sb3, sb4 = st.columns(4)
+    sb1.metric("Filtered Rows", f"{total_filtered:,}", delta=f"of {len(raw_df):,} total")
+    sb2.metric("Visible Columns", f"{len(visible_cols)} / {len(raw_df.columns)}")
+    sb3.metric("Displaying Rows", f"{len(display_df):,}")
+    miss_pct_view = (view_df.isna().mean().mean() * 100) if not view_df.empty else 0.0
+    sb4.metric("Blanks in Filtered View", f"{miss_pct_view:.1f}%")
+
+    # Render Table (with optional Excel-style conditional highlight for blanks)
+    if view_df.empty:
+        st.warning("No rows match your current filters.")
+    else:
+        if highlight_blanks and (len(display_df) * len(display_df.columns) <= 10000):
+            st.dataframe(display_df.style.highlight_null(color="#FEF3C7"), use_container_width=True, height=480)
+        else:
+            if highlight_blanks:
+                st.caption("Table exceeds 10,000 cells on this page—switch to 50 or 100 rows per page to highlight blank cells.")
+            st.dataframe(display_df, use_container_width=True, height=480)
+
+    # 5. Excel Formula Bar & Mini Pivot Table on Filtered Rows
+    if not view_df.empty:
+        num_in_view = view_df.select_dtypes(include="number").columns.tolist()
+        if num_in_view:
+            with st.expander("🧮 Quick Excel Formula Bar (Sum / Average / Min / Max on Filtered Rows)"):
+                formula_cols = st.multiselect(
+                    "Select numeric column(s) to summarize:",
+                    options=num_in_view,
+                    default=num_in_view[:5],
+                    key=f"raw_fbar_{form_key_tag}",
+                )
+                if formula_cols:
+                    fbar_df = pd.DataFrame({
+                        "Non-Blank Count": view_df[formula_cols].count(),
+                        "Sum": view_df[formula_cols].sum().round(2),
+                        "Average": view_df[formula_cols].mean().round(2),
+                        "Median": view_df[formula_cols].median().round(2),
+                        "Min": view_df[formula_cols].min().round(2),
+                        "Max": view_df[formula_cols].max().round(2),
+                    })
+                    st.dataframe(fbar_df, use_container_width=True)
+
+        with st.expander("📊 Quick Pivot Summary (Group Filtered Rows Without Excel)"):
+            pv1, pv2, pv3 = st.columns(3)
+            grp_col = pv1.selectbox("Group by column", visible_cols, key=f"raw_pv_grp_{form_key_tag}")
+            val_opts = ["(Row Count Only)"] + num_in_view
+            val_col = pv2.selectbox("Summarize numeric column", val_opts, key=f"raw_pv_val_{form_key_tag}")
+            agg_fn = pv3.selectbox("Aggregation", ["count", "sum", "mean", "median", "min", "max"], key=f"raw_pv_fn_{form_key_tag}")
+
+            if val_col == "(Row Count Only)":
+                piv = view_df[grp_col].fillna("(Blank)").value_counts().reset_index()
+                piv.columns = [grp_col, "Count"]
+                piv["Share (%)"] = (piv["Count"] / len(view_df) * 100).round(1)
+            else:
+                piv = (
+                    view_df.assign(**{grp_col: view_df[grp_col].fillna("(Blank)")})
+                    .groupby(grp_col)[val_col]
+                    .agg(agg_fn)
+                    .round(2)
+                    .reset_index()
+                    .rename(columns={val_col: f"{agg_fn.title()} of {val_col}"})
+                    .sort_values(by=f"{agg_fn.title()} of {val_col}", ascending=False)
+                )
+            st.dataframe(piv, use_container_width=True)
+
+    # 6. Export Exact Filtered & Selected View (CSV + Auto-Filtered Excel)
+    st.markdown("**⬇️ Export Filtered View (Exports all matching rows & visible columns)**")
+    dl1, dl2 = st.columns(2)
+    dl1.download_button(
+        "⬇️ Download Filtered View (.csv)",
+        view_df.to_csv(index=False).encode("utf-8"),
+        f"{raw_form_obj['id_string']}_filtered_view.csv",
+        "text/csv",
+        key=f"raw_dl_csv_{form_key_tag}",
+    )
+
+    if importlib.util.find_spec("openpyxl") is not None:
+        raw_xlsx_buf = io.BytesIO()
+        with pd.ExcelWriter(raw_xlsx_buf, engine="openpyxl") as writer:
+            view_df.to_excel(writer, sheet_name="Filtered Data", index=False)
+            ws = writer.sheets["Filtered Data"]
+            ws.freeze_panes = "A2"
+            if len(view_df.columns) > 0:
+                ws.auto_filter.ref = ws.dimensions
+            for idx, col_name in enumerate(view_df.columns, start=1):
+                col_letter = ws.cell(row=1, column=idx).column_letter
+                sample_vals = view_df[col_name].head(100).fillna("").astype(str).tolist()
+                max_len = max([len(str(col_name))] + [len(v) for v in sample_vals])
+                ws.column_dimensions[col_letter].width = min(max_len + 4, 45)
+        dl2.download_button(
+            "⬇️ Download Filtered View (.xlsx with Excel Filters)",
+            raw_xlsx_buf.getvalue(),
+            f"{raw_form_obj['id_string']}_filtered_view.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"raw_dl_xlsx_{form_key_tag}",
         )
