@@ -511,6 +511,103 @@ def is_smap_meta_col(col_name):
     }
 
 
+def build_excel_bytes(sheet_dict):
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        for s_name, df_s in sheet_dict.items():
+            safe_name = re.sub(r"[\[\]\*\?/\\:]", "_", str(s_name))[:31]
+            df_s.to_excel(writer, sheet_name=safe_name, index=False)
+            ws = writer.sheets[safe_name]
+            ws.freeze_panes = "A2"
+            if len(df_s.columns) > 0:
+                ws.auto_filter.ref = ws.dimensions
+            for idx, col_name in enumerate(df_s.columns, start=1):
+                col_letter = ws.cell(row=1, column=idx).column_letter
+                sample_vals = df_s[col_name].head(100).fillna("").astype(str).tolist()
+                max_len = max([len(str(col_name))] + [len(v) for v in sample_vals])
+                ws.column_dimensions[col_letter].width = min(max_len + 4, 45)
+    return buf.getvalue()
+
+
+def build_multi_crosstab(df_in, row_fields, col_fields, metric_mode, val_col, agg_fn, show_totals):
+    """Build a multi-row x multi-column cross-tab/pivot safe for Streamlit & Plotly."""
+    src = df_in.copy()
+    for c in row_fields + col_fields:
+        src[c] = src[c].fillna("(Blank)").astype(str).replace({"": "(Blank)"})
+
+    if not col_fields:
+        if val_col == "(Row Count)":
+            grp = src.groupby(row_fields, dropna=False).size().reset_index(name="Count")
+            grp = grp.sort_values(by="Count", ascending=False).reset_index(drop=True)
+            chart_df = grp.copy()
+            if metric_mode == "Total %":
+                tot_c = grp["Count"].sum()
+                grp["Total %"] = (grp["Count"] / tot_c * 100).round(1) if tot_c else 0.0
+            if show_totals and not grp.empty:
+                tot_row = {rf: ("Total" if i == 0 else "") for i, rf in enumerate(row_fields)}
+                tot_row["Count"] = int(grp["Count"].sum())
+                if "Total %" in grp.columns:
+                    tot_row["Total %"] = 100.0
+                grp = pd.concat([grp, pd.DataFrame([tot_row])], ignore_index=True)
+            return grp, chart_df, "Count"
+        else:
+            agg_label = f"{agg_fn.title()} of {val_col}"
+            grp = src.groupby(row_fields, dropna=False)[val_col].agg(agg_fn).round(2).reset_index(name=agg_label)
+            grp = grp.sort_values(by=agg_label, ascending=False).reset_index(drop=True)
+            chart_df = grp.copy()
+            if show_totals and agg_fn in ("count", "sum") and not grp.empty:
+                tot_row = {rf: ("Total" if i == 0 else "") for i, rf in enumerate(row_fields)}
+                tot_row[agg_label] = round(float(grp[agg_label].sum()), 2)
+                grp = pd.concat([grp, pd.DataFrame([tot_row])], ignore_index=True)
+            return grp, chart_df, agg_label
+
+    row_keys = [src[c] for c in row_fields]
+    col_keys = [src[c] for c in col_fields]
+
+    if val_col == "(Row Count)":
+        norm_map = {"Count": False, "Row %": "index", "Column %": "columns", "Total %": "all"}
+        norm = norm_map.get(metric_mode, False)
+        ct_raw = pd.crosstab(row_keys, col_keys, margins=False)
+        ct = pd.crosstab(row_keys, col_keys, normalize=norm, margins=show_totals, margins_name="Total")
+        if norm is not False:
+            ct = (ct * 100).round(1)
+        y_title = metric_mode
+    else:
+        ct_raw = pd.pivot_table(
+            src, index=row_fields, columns=col_fields, values=val_col, aggfunc=agg_fn, fill_value=0
+        ).round(2)
+        ct = pd.pivot_table(
+            src,
+            index=row_fields,
+            columns=col_fields,
+            values=val_col,
+            aggfunc=agg_fn,
+            fill_value=0,
+            margins=show_totals,
+            margins_name="Total",
+        ).round(2)
+        y_title = f"{agg_fn.title()} of {val_col}"
+
+    def flatten_cols(df_obj):
+        if isinstance(df_obj.columns, pd.MultiIndex):
+            df_obj.columns = [
+                "Total" if col[0] == "Total" else " | ".join(str(x) for x in col if str(x) != "")
+                for col in df_obj.columns
+            ]
+        else:
+            df_obj.columns = [str(c) for c in df_obj.columns]
+        return df_obj
+
+    ct = flatten_cols(ct)
+    ct_raw = flatten_cols(ct_raw)
+
+    disp_df = ct.reset_index()
+    disp_df.columns = [str(c) for c in disp_df.columns]
+    chart_df = ct_raw.reset_index()
+    chart_df.columns = [str(c) for c in chart_df.columns]
+    return disp_df, chart_df, y_title
+
+
 # ==============================================================================
 # 3. LOAD ALL ACTIVE FORMS & AUTO-DETECT DISTRICT / MUNICIPALITY / WARD COLUMNS
 # ==============================================================================
@@ -1462,7 +1559,7 @@ with tab_deep:
             )
             st.plotly_chart(style_fig(fig_ct, height=400), use_container_width=True)
 
-    st.info("💡 Need Excel-style multi-column filtering, sorting, column hiding, or Pivot totals? Open the **📄 Raw Data (Excel View)** tab above.")
+    st.info("💡 Need Excel-style multi-column filtering, sorting, column hiding, or multi-level Cross-Tabs? Open the **📄 Raw Data (Excel View)** tab above.")
 
 
 # ------------------------------------------------------------------------------
@@ -1470,7 +1567,7 @@ with tab_deep:
 # ------------------------------------------------------------------------------
 with tab_raw:
     st.subheader("📄 Raw Dataset Explorer (Excel-Style Filter, Sort & Pivot)")
-    st.caption("Filter, search, hide columns, sort, and summarize live Smap data directly in your browser without downloading to Excel.")
+    st.caption("Filter, search, hide columns, sort, and build multi-level cross-tabs directly in your browser without downloading to Excel.")
 
     rs1, rs2 = st.columns([2, 1])
     with rs1:
@@ -1573,7 +1670,6 @@ with tab_raw:
                 with box:
                     st.markdown(f"**Filter: `{fcol}`**")
 
-                    # Case A: Numeric column (range slider)
                     if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
                         non_null = series.dropna()
                         if non_null.empty:
@@ -1599,7 +1695,6 @@ with tab_raw:
                                 if not inc_na:
                                     filtered_df = filtered_df[filtered_df[fcol].notna()]
 
-                    # Case B: Datetime or parseable date column
                     elif pd.api.types.is_datetime64_any_dtype(series) or (
                         any(tok in fcol.lower() for tok in ["date", "time", "_start", "_end"])
                         and parse_dt_series(series).notna().sum() > max(1, int(len(series.dropna()) * 0.6))
@@ -1628,7 +1723,6 @@ with tab_raw:
                                     cond = cond | cur_dt.isna()
                                 filtered_df = filtered_df[cond]
 
-                    # Case C: Categorical / Low-cardinality (<= 40 unique values) -> Excel checkboxes
                     elif series.nunique(dropna=True) <= 40:
                         opts = sorted(series.fillna("(Blank)").astype(str).unique().tolist())
                         picked = st.multiselect(
@@ -1640,7 +1734,6 @@ with tab_raw:
                         )
                         filtered_df = filtered_df[filtered_df[fcol].fillna("(Blank)").astype(str).isin(picked)]
 
-                    # Case D: High-cardinality text -> Contains / Equals / Starts with / Blanks
                     else:
                         op = st.selectbox(
                             "Condition",
@@ -1663,7 +1756,6 @@ with tab_raw:
                         elif op == "Is Not Blank":
                             filtered_df = filtered_df[filtered_df[fcol].notna() & (filtered_df[fcol].astype(str).str.strip() != "")]
 
-    # Apply Global Search across all rows
     if global_search.strip():
         term = global_search.strip()
         g_mask = filtered_df.astype(str).apply(
@@ -1708,7 +1800,6 @@ with tab_raw:
 
     view_df = filtered_df[visible_cols].copy()
 
-    # Pagination
     total_filtered = len(view_df)
     if page_size != "All" and total_filtered > int(page_size):
         n_pages = (total_filtered - 1) // int(page_size) + 1
@@ -1722,7 +1813,7 @@ with tab_raw:
             st.metric("Matching Rows", f"{total_filtered:,} / {len(raw_df):,}")
         display_df = view_df
 
-    # 4. Excel Status Bar (KPIs + Numeric Totals)
+    # 4. Excel Status Bar (KPIs)
     sb1, sb2, sb3, sb4 = st.columns(4)
     sb1.metric("Filtered Rows", f"{total_filtered:,}", delta=f"of {len(raw_df):,} total")
     sb2.metric("Visible Columns", f"{len(visible_cols)} / {len(raw_df.columns)}")
@@ -1730,7 +1821,6 @@ with tab_raw:
     miss_pct_view = (view_df.isna().mean().mean() * 100) if not view_df.empty else 0.0
     sb4.metric("Blanks in Filtered View", f"{miss_pct_view:.1f}%")
 
-    # Render Table (with optional Excel-style conditional highlight for blanks)
     if view_df.empty:
         st.warning("No rows match your current filters.")
     else:
@@ -1741,7 +1831,7 @@ with tab_raw:
                 st.caption("Table exceeds 10,000 cells on this page—switch to 50 or 100 rows per page to highlight blank cells.")
             st.dataframe(display_df, use_container_width=True, height=480)
 
-    # 5. Excel Formula Bar & Mini Pivot Table on Filtered Rows
+    # 5. Excel Formula Bar + Multi-Dimensional Cross-Tab & Pivot Builder
     if not view_df.empty:
         num_in_view = view_df.select_dtypes(include="number").columns.tolist()
         if num_in_view:
@@ -1763,31 +1853,177 @@ with tab_raw:
                     })
                     st.dataframe(fbar_df, use_container_width=True)
 
-        with st.expander("📊 Quick Pivot Summary (Group Filtered Rows Without Excel)"):
-            pv1, pv2, pv3 = st.columns(3)
-            grp_col = pv1.selectbox("Group by column", visible_cols, key=f"raw_pv_grp_{form_key_tag}")
-            val_opts = ["(Row Count Only)"] + num_in_view
-            val_col = pv2.selectbox("Summarize numeric column", val_opts, key=f"raw_pv_val_{form_key_tag}")
-            agg_fn = pv3.selectbox("Aggregation", ["count", "sum", "mean", "median", "min", "max"], key=f"raw_pv_fn_{form_key_tag}")
+        # Upgraded Multi-Row x Multi-Column Cross-Tab / Pivot Builder
+        with st.expander("📊 Excel Pivot & Multi-Cross-Tab Builder (e.g., District × Gender & More)", expanded=True):
+            st.caption(
+                "Create one or more custom Cross-Tabs on your currently filtered rows. "
+                "Pick multiple Row fields (e.g., District + Municipality) and multiple Column/Sub-Column fields (e.g., Gender)."
+            )
 
-            if val_col == "(Row Count Only)":
-                piv = view_df[grp_col].fillna("(Blank)").value_counts().reset_index()
-                piv.columns = [grp_col, "Count"]
-                piv["Share (%)"] = (piv["Count"] / len(view_df) * 100).round(1)
-            else:
-                piv = (
-                    view_df.assign(**{grp_col: view_df[grp_col].fillna("(Blank)")})
-                    .groupby(grp_col)[val_col]
-                    .agg(agg_fn)
-                    .round(2)
-                    .reset_index()
-                    .rename(columns={val_col: f"{agg_fn.title()} of {val_col}"})
-                    .sort_values(by=f"{agg_fn.title()} of {val_col}", ascending=False)
-                )
-            st.dataframe(piv, use_container_width=True)
+            all_pivot_cols = list(filtered_df.columns)
+            num_pivot_cols = filtered_df.select_dtypes(include="number").columns.tolist()
+            has_openpyxl_raw = importlib.util.find_spec("openpyxl") is not None
+
+            # Smart defaults (auto-detect District & Gender if present)
+            auto_piv_dist = find_col(filtered_df, ["district", "dist", "district_name", "jilla"])
+            auto_piv_mun = find_col(filtered_df, ["municipality", "mun"], exact_only=True) or find_col(
+                filtered_df, ["municipality", "palika", "local_level", "gaupalika", "nagarpalika"]
+            )
+            auto_piv_gen = find_col(filtered_df, ["gender", "sex", "respondent_gender", "farmer_gender"])
+
+            n_panels = st.radio(
+                "Number of Cross-Tab / Pivot Panels to display:",
+                options=[1, 2, 3, 4],
+                index=1,
+                horizontal=True,
+                key=f"raw_piv_n_{form_key_tag}",
+            )
+
+            # Arrange panels in 2-column grid when >= 2 panels
+            for p_idx in range(n_panels):
+                if p_idx % 2 == 0:
+                    panel_cols = st.columns(2 if n_panels >= 2 else 1)
+                container = panel_cols[p_idx % 2] if n_panels >= 2 else panel_cols[0]
+
+                with container:
+                    with st.container(border=True):
+                        st.markdown(f"**Cross-Tab / Pivot {p_idx + 1}**")
+
+                        # Panel smart defaults
+                        if p_idx == 0:
+                            def_rows = [auto_piv_dist] if auto_piv_dist in all_pivot_cols else [visible_cols[0]]
+                            def_cols = [auto_piv_gen] if (auto_piv_gen in all_pivot_cols and auto_piv_gen not in def_rows) else []
+                        elif p_idx == 1:
+                            def_rows = [auto_piv_dist] if auto_piv_dist in all_pivot_cols else [visible_cols[0]]
+                            def_cols = [auto_piv_mun] if (auto_piv_mun in all_pivot_cols and auto_piv_mun not in def_rows) else []
+                        else:
+                            def_rows = [visible_cols[0]]
+                            def_cols = []
+
+                        pc1, pc2 = st.columns(2)
+                        row_fields = pc1.multiselect(
+                            "Row Field(s) (Main + Sub-Row)",
+                            options=all_pivot_cols,
+                            default=def_rows,
+                            key=f"raw_pv_rows_{form_key_tag}_{p_idx}",
+                        )
+                        col_fields = pc2.multiselect(
+                            "Column Field(s) (Col + Sub-Col)",
+                            options=all_pivot_cols,
+                            default=def_cols,
+                            key=f"raw_pv_cols_{form_key_tag}_{p_idx}",
+                        )
+
+                        pm1, pm2, pm3, pm4 = st.columns([1.2, 1.2, 1, 0.8])
+                        val_col = pm1.selectbox(
+                            "Value",
+                            ["(Row Count)"] + num_pivot_cols,
+                            key=f"raw_pv_val_{form_key_tag}_{p_idx}",
+                        )
+                        if val_col == "(Row Count)":
+                            metric_mode = pm2.selectbox(
+                                "Display As",
+                                ["Count", "Row %", "Column %", "Total %"],
+                                key=f"raw_pv_mode_{form_key_tag}_{p_idx}",
+                            )
+                            agg_fn = "count"
+                        else:
+                            metric_mode = "Numeric"
+                            agg_fn = pm2.selectbox(
+                                "Aggregate",
+                                ["sum", "mean", "median", "count", "min", "max"],
+                                key=f"raw_pv_agg_{form_key_tag}_{p_idx}",
+                            )
+
+                        chart_style = pm3.selectbox(
+                            "Chart",
+                            ["Grouped Bar", "Stacked Bar", "Hide Chart"],
+                            key=f"raw_pv_ch_{form_key_tag}_{p_idx}",
+                        )
+                        show_totals = pm4.checkbox(
+                            "Totals",
+                            value=True,
+                            key=f"raw_pv_tot_{form_key_tag}_{p_idx}",
+                        )
+
+                        # Validation guards
+                        overlap_rc = set(row_fields) & set(col_fields)
+                        if not row_fields:
+                            st.info("Select at least one **Row Field**.")
+                        elif overlap_rc:
+                            st.warning(f"Remove {', '.join(overlap_rc)} from either Rows or Columns (cannot be in both).")
+                        elif val_col != "(Row Count)" and (val_col in row_fields or val_col in col_fields):
+                            st.warning(f"Numeric value `{val_col}` cannot also be selected as a Row or Column field.")
+                        else:
+                            piv_disp, piv_chart, y_lbl = build_multi_crosstab(
+                                filtered_df,
+                                row_fields=row_fields,
+                                col_fields=col_fields,
+                                metric_mode=metric_mode,
+                                val_col=val_col,
+                                agg_fn=agg_fn,
+                                show_totals=show_totals,
+                            )
+                            st.dataframe(piv_disp, use_container_width=True)
+
+                            # Chart rendering
+                            if chart_style != "Hide Chart" and not piv_chart.empty:
+                                if len(row_fields) == 1:
+                                    x_lbl = row_fields[0]
+                                else:
+                                    x_lbl = " | ".join(row_fields)
+                                    piv_chart[x_lbl] = piv_chart[row_fields].astype(str).agg(" | ".join, axis=1)
+
+                                if not col_fields:
+                                    fig_piv = px.bar(
+                                        piv_chart,
+                                        x=x_lbl,
+                                        y=y_lbl if y_lbl in piv_chart.columns else piv_chart.columns[-1],
+                                        text=y_lbl if y_lbl in piv_chart.columns else piv_chart.columns[-1],
+                                        color_discrete_sequence=["#0F766E"],
+                                        title=f"{' + '.join(row_fields)} ({y_lbl})",
+                                    )
+                                else:
+                                    val_cols_melt = [c for c in piv_chart.columns if c not in row_fields and c != x_lbl]
+                                    melted = piv_chart.melt(
+                                        id_vars=[x_lbl],
+                                        value_vars=val_cols_melt,
+                                        var_name="Category",
+                                        value_name=y_lbl,
+                                    )
+                                    fig_piv = px.bar(
+                                        melted,
+                                        x=x_lbl,
+                                        y=y_lbl,
+                                        color="Category",
+                                        barmode="stack" if chart_style == "Stacked Bar" else "group",
+                                        color_discrete_sequence=MEL_PALETTE,
+                                        title=f"{' + '.join(row_fields)} by {' + '.join(col_fields)}",
+                                    )
+                                fig_piv = style_fig(fig_piv, height=340)
+                                fig_piv.update_layout(legend=dict(orientation="h", y=-0.28, title=None))
+                                st.plotly_chart(fig_piv, use_container_width=True)
+
+                            # Export buttons for this Cross-Tab
+                            dl_p1, dl_p2 = st.columns(2)
+                            dl_p1.download_button(
+                                "⬇️ Cross-Tab CSV",
+                                piv_disp.to_csv(index=False).encode("utf-8"),
+                                f"crosstab_{p_idx + 1}_{raw_form_obj['id_string']}.csv",
+                                "text/csv",
+                                key=f"raw_pv_csv_{form_key_tag}_{p_idx}",
+                            )
+                            if has_openpyxl_raw:
+                                dl_p2.download_button(
+                                    "⬇️ Cross-Tab Excel",
+                                    build_excel_bytes({f"CrossTab_{p_idx + 1}": piv_disp}),
+                                    f"crosstab_{p_idx + 1}_{raw_form_obj['id_string']}.xlsx",
+                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                    key=f"raw_pv_xlsx_{form_key_tag}_{p_idx}",
+                                )
 
     # 6. Export Exact Filtered & Selected View (CSV + Auto-Filtered Excel)
-    st.markdown("**⬇️ Export Filtered View (Exports all matching rows & visible columns)**")
+    st.markdown("**⬇️ Export Filtered Raw View (Exports all matching rows & visible columns)**")
     dl1, dl2 = st.columns(2)
     dl1.download_button(
         "⬇️ Download Filtered View (.csv)",
@@ -1798,21 +2034,9 @@ with tab_raw:
     )
 
     if importlib.util.find_spec("openpyxl") is not None:
-        raw_xlsx_buf = io.BytesIO()
-        with pd.ExcelWriter(raw_xlsx_buf, engine="openpyxl") as writer:
-            view_df.to_excel(writer, sheet_name="Filtered Data", index=False)
-            ws = writer.sheets["Filtered Data"]
-            ws.freeze_panes = "A2"
-            if len(view_df.columns) > 0:
-                ws.auto_filter.ref = ws.dimensions
-            for idx, col_name in enumerate(view_df.columns, start=1):
-                col_letter = ws.cell(row=1, column=idx).column_letter
-                sample_vals = view_df[col_name].head(100).fillna("").astype(str).tolist()
-                max_len = max([len(str(col_name))] + [len(v) for v in sample_vals])
-                ws.column_dimensions[col_letter].width = min(max_len + 4, 45)
         dl2.download_button(
             "⬇️ Download Filtered View (.xlsx with Excel Filters)",
-            raw_xlsx_buf.getvalue(),
+            build_excel_bytes({"Filtered Data": view_df}),
             f"{raw_form_obj['id_string']}_filtered_view.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key=f"raw_dl_xlsx_{form_key_tag}",
