@@ -1,10 +1,13 @@
 import importlib.util
 import io
 import re
+import time
 import pandas as pd
 import plotly.express as px
 import requests
+from requests.adapters import HTTPAdapter
 import streamlit as st
+from urllib3.util.retry import Retry
 
 SMAP_SERVER = "https://sg.smap.com.au"
 NEPAL_TZ = "Asia/Kathmandu"
@@ -231,7 +234,7 @@ st.markdown(
 
 
 # ==============================================================================
-# 1. AUTHENTICATION & SMAP API HELPERS
+# 1. AUTHENTICATION & RESILIENT SMAP API HELPERS
 # ==============================================================================
 with st.sidebar:
     st.header("🔐 Smap Login")
@@ -251,29 +254,50 @@ if not ((username and password) or api_key):
     st.stop()
 
 
+@st.cache_resource
+def get_http_session():
+    session = requests.Session()
+    retry = Retry(
+        total=3,
+        connect=3,
+        read=2,
+        backoff_factor=1.5,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+    )
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=4)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
 def smap_get(path):
     url = f"{SMAP_SERVER}{path}"
+    session = get_http_session()
     if api_key:
-        r = requests.get(url, headers={"x-api-key": api_key}, timeout=45)
+        r = session.get(url, headers={"x-api-key": api_key}, timeout=45)
     else:
-        r = requests.get(url, auth=(username, password), timeout=45)
+        r = session.get(url, auth=(username, password), timeout=45)
     r.raise_for_status()
     return r
 
 
-@st.cache_data(ttl=300, show_spinner="Connecting to Smap & fetching form list...")
+@st.cache_data(ttl=600, show_spinner="Connecting to Smap & fetching form list...")
 def get_forms(user_token_key):
     prefix = "/api/v2" if api_key else "/api/v1"
     return smap_get(f"{prefix}/data").json()
 
 
-@st.cache_data(ttl=300, show_spinner="Loading survey records from Smap...")
+@st.cache_data(ttl=600, show_spinner="Loading survey records from Smap...")
 def get_survey_data(id_string, subform=None, user_token_key=""):
     prefix = "/api/v2" if api_key else "/api/v1"
     params = ["meta=yes", f"tz={NEPAL_TZ}"]
     if subform:
         params.append(f"form={subform}")
     query = "?" + "&".join(params)
+
+    # Polite pause so Smap doesn't rate-limit burst connections
+    time.sleep(0.25)
 
     try:
         r = smap_get(f"{prefix}/data.csv/{id_string}{query}")
@@ -298,6 +322,13 @@ try:
 except requests.HTTPError as e:
     code = e.response.status_code if e.response is not None else "Error"
     st.error(f"Login or API failed ({code}). Please verify your Smap credentials.")
+    st.stop()
+except requests.RequestException as e:
+    st.error(
+        f"Unable to reach Smap server ({SMAP_SERVER}). It may be temporarily restarting or busy. "
+        "Please wait a moment and click **🔄 Refresh Live Data**."
+    )
+    st.caption(f"Details: {e}")
     st.stop()
 
 if not forms:
@@ -620,17 +651,28 @@ for f in active_forms:
     except requests.HTTPError as ex:
         status = ex.response.status_code if ex.response is not None else "HTTP Error"
         load_errors[f["title"]] = f"Access denied ({status}) — check 'Analyst' or 'View Data' role in Smap."
+    except requests.ConnectionError:
+        load_errors[f["title"]] = (
+            "Connection refused by sg.smap.com.au (server may be briefly restarting or throttling connections)."
+        )
     except Exception as ex:
         load_errors[f["title"]] = str(ex)
 
 if load_errors:
-    with st.expander(f"⚠️ Could not load {len(load_errors)} form(s)"):
+    with st.expander(f"⚠️ Could not load {len(load_errors)} form(s)", expanded=(not datasets)):
         for fname, err in load_errors.items():
             st.write(f"**{fname}:** {err}")
+        st.caption("Tip: Check if https://sg.smap.com.au opens in your browser, then click **🔄 Refresh Live Data** in the sidebar.")
 
 if not datasets:
-    st.error("None of the selected forms could be loaded.")
+    st.error(
+        "None of the selected forms could be loaded from Smap right now. "
+        "Please wait a moment and click **🔄 Refresh Live Data** in the sidebar."
+    )
     st.stop()
+
+# Only use forms that successfully loaded into `datasets` (prevents KeyError!)
+loaded_forms = [f for f in active_forms if f["title"] in datasets]
 
 # Sidebar: District, Municipality & Ward Column Mapping (Auto-detected with manual override)
 geo_col_map = {}
@@ -1419,8 +1461,8 @@ with tab_qa:
 # TAB 4: SINGLE FORM DEEP-DIVE (FREQUENCIES, STATS, CROSS-TABS)
 # ------------------------------------------------------------------------------
 with tab_deep:
-    chosen_title = st.selectbox("Select a Form", [f["title"] for f in active_forms], key="deep_form")
-    chosen_form = next(f for f in active_forms if f["title"] == chosen_title)
+    chosen_title = st.selectbox("Select a Form", [f["title"] for f in loaded_forms], key="deep_form")
+    chosen_form = next(f for f in loaded_forms if f["title"] == chosen_title)
 
     subforms = chosen_form.get("subforms", {})
     chosen_subform = None
@@ -1435,9 +1477,8 @@ with tab_deep:
             if chosen_subform is None
             else get_survey_data(chosen_form["id_string"], subform=chosen_subform, user_token_key=auth_cache_key)
         )
-    except requests.HTTPError as ex:
-        status = ex.response.status_code if ex.response is not None else ""
-        st.error(f"Smap returned {status} for {chosen_title}.")
+    except requests.RequestException as ex:
+        st.error(f"Could not fetch {chosen_title} from Smap right now: {ex}")
         st.stop()
 
     if df.empty:
@@ -1571,8 +1612,8 @@ with tab_raw:
 
     rs1, rs2 = st.columns([2, 1])
     with rs1:
-        raw_title = st.selectbox("Select Form", [f["title"] for f in active_forms], key="raw_form_select")
-        raw_form_obj = next(f for f in active_forms if f["title"] == raw_title)
+        raw_title = st.selectbox("Select Form", [f["title"] for f in loaded_forms], key="raw_form_select")
+        raw_form_obj = next(f for f in loaded_forms if f["title"] == raw_title)
 
     raw_subforms = raw_form_obj.get("subforms", {})
     raw_subform_name = None
@@ -1590,9 +1631,8 @@ with tab_raw:
             if raw_subform_name is None
             else get_survey_data(raw_form_obj["id_string"], subform=raw_subform_name, user_token_key=auth_cache_key)
         )
-    except requests.HTTPError as ex:
-        status = ex.response.status_code if ex.response is not None else ""
-        st.error(f"Smap returned {status} for {raw_title}.")
+    except requests.RequestException as ex:
+        st.error(f"Could not fetch {raw_title} from Smap right now: {ex}")
         st.stop()
 
     if raw_df.empty:
@@ -1853,7 +1893,6 @@ with tab_raw:
                     })
                     st.dataframe(fbar_df, use_container_width=True)
 
-        # Upgraded Multi-Row x Multi-Column Cross-Tab / Pivot Builder
         with st.expander("📊 Excel Pivot & Multi-Cross-Tab Builder (e.g., District × Gender & More)", expanded=True):
             st.caption(
                 "Create one or more custom Cross-Tabs on your currently filtered rows. "
@@ -1864,7 +1903,6 @@ with tab_raw:
             num_pivot_cols = filtered_df.select_dtypes(include="number").columns.tolist()
             has_openpyxl_raw = importlib.util.find_spec("openpyxl") is not None
 
-            # Smart defaults (auto-detect District & Gender if present)
             auto_piv_dist = find_col(filtered_df, ["district", "dist", "district_name", "jilla"])
             auto_piv_mun = find_col(filtered_df, ["municipality", "mun"], exact_only=True) or find_col(
                 filtered_df, ["municipality", "palika", "local_level", "gaupalika", "nagarpalika"]
@@ -1879,7 +1917,6 @@ with tab_raw:
                 key=f"raw_piv_n_{form_key_tag}",
             )
 
-            # Arrange panels in 2-column grid when >= 2 panels
             for p_idx in range(n_panels):
                 if p_idx % 2 == 0:
                     panel_cols = st.columns(2 if n_panels >= 2 else 1)
@@ -1889,7 +1926,6 @@ with tab_raw:
                     with st.container(border=True):
                         st.markdown(f"**Cross-Tab / Pivot {p_idx + 1}**")
 
-                        # Panel smart defaults
                         if p_idx == 0:
                             def_rows = [auto_piv_dist] if auto_piv_dist in all_pivot_cols else [visible_cols[0]]
                             def_cols = [auto_piv_gen] if (auto_piv_gen in all_pivot_cols and auto_piv_gen not in def_rows) else []
@@ -1946,7 +1982,6 @@ with tab_raw:
                             key=f"raw_pv_tot_{form_key_tag}_{p_idx}",
                         )
 
-                        # Validation guards
                         overlap_rc = set(row_fields) & set(col_fields)
                         if not row_fields:
                             st.info("Select at least one **Row Field**.")
@@ -1966,7 +2001,6 @@ with tab_raw:
                             )
                             st.dataframe(piv_disp, use_container_width=True)
 
-                            # Chart rendering
                             if chart_style != "Hide Chart" and not piv_chart.empty:
                                 if len(row_fields) == 1:
                                     x_lbl = row_fields[0]
@@ -2004,7 +2038,6 @@ with tab_raw:
                                 fig_piv.update_layout(legend=dict(orientation="h", y=-0.28, title=None))
                                 st.plotly_chart(fig_piv, use_container_width=True)
 
-                            # Export buttons for this Cross-Tab
                             dl_p1, dl_p2 = st.columns(2)
                             dl_p1.download_button(
                                 "⬇️ Cross-Tab CSV",
