@@ -223,7 +223,7 @@ st.markdown(
     """
     <div style="background: linear-gradient(90deg, #0F766E 0%, #115E59 60%, #1E293B 100%);
                 padding: 18px 24px; border-radius: 10px; color: white; margin-bottom: 18px;">
-        <h2 style="margin: 0; color: white; font-size: 1.65rem;">🌿 DINPP Live MEL & Donor Dashboard</h2>
+        <h2 style="margin: 0; color: white; font-size: 1.65rem;">🌿 DINPP Live MEL Dashboard</h2>
         <p style="margin: 4px 0 0 0; color: #CCFBF1; font-size: 0.92rem;">
             Real-time multi-form overview, District, Municipality & Ward coverage, cross-form linkage, QA, and Excel-style raw data explorer
         </p>
