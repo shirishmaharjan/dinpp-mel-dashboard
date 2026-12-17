@@ -163,7 +163,7 @@ MUNICIPALITY_CODE_MAP = {
 }
 
 st.set_page_config(
-    page_title="DINPP | Live MEL & Donor Dashboard",
+    page_title="DINPP | Live MEL Dashboard",
     page_icon="🌿",
     layout="wide",
     initial_sidebar_state="expanded",
